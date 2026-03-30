@@ -27,6 +27,10 @@ db.exec(`
   );
 `);
 
+import { GoogleGenAI } from "@google/genai";
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
@@ -90,12 +94,30 @@ async function startServer() {
   app.get("/api/admin/stats", (req, res) => {
     // Simple secret key for demo purposes
     const secret = req.query.secret;
-    if (secret !== "mzplus_admin_2025") {
+    const correctSecret = "mzplus_admin_2025";
+    
+    if (!secret || String(secret).trim() !== correctSecret) {
       return res.status(403).json({ error: "Unauthorized" });
     }
 
-    const totalVisits = (db.prepare("SELECT COUNT(*) as count FROM visits").get() as any).count;
-    const totalClicks = (db.prepare("SELECT COUNT(*) as count FROM clicks").get() as any).count;
+    const stats = {
+      total: {
+        visits: (db.prepare("SELECT COUNT(*) as count FROM visits").get() as any).count,
+        clicks: (db.prepare("SELECT COUNT(*) as count FROM clicks").get() as any).count,
+      },
+      today: {
+        visits: (db.prepare("SELECT COUNT(*) as count FROM visits WHERE date(timestamp) = date('now')").get() as any).count,
+        clicks: (db.prepare("SELECT COUNT(*) as count FROM clicks WHERE date(timestamp) = date('now')").get() as any).count,
+      },
+      yesterday: {
+        visits: (db.prepare("SELECT COUNT(*) as count FROM visits WHERE date(timestamp) = date('now', '-1 day')").get() as any).count,
+        clicks: (db.prepare("SELECT COUNT(*) as count FROM clicks WHERE date(timestamp) = date('now', '-1 day')").get() as any).count,
+      },
+      week: {
+        visits: (db.prepare("SELECT COUNT(*) as count FROM visits WHERE date(timestamp) >= date('now', '-7 days')").get() as any).count,
+        clicks: (db.prepare("SELECT COUNT(*) as count FROM clicks WHERE date(timestamp) >= date('now', '-7 days')").get() as any).count,
+      }
+    };
     
     const visitsByCountry = db.prepare(`
       SELECT country, COUNT(*) as count 
@@ -115,17 +137,36 @@ async function startServer() {
       SELECT timestamp, country 
       FROM visits 
       ORDER BY timestamp DESC 
-      LIMIT 10
+      LIMIT 15
     `).all();
 
     res.json({
-      totalVisits,
-      totalClicks,
+      ...stats,
       visitsByCountry,
       clicksByCountry,
       recentVisits,
-      conversionRate: totalVisits > 0 ? ((totalClicks / totalVisits) * 100).toFixed(2) : 0
+      conversionRate: stats.total.visits > 0 ? ((stats.total.clicks / stats.total.visits) * 100).toFixed(2) : 0
     });
+  });
+
+  app.post("/api/ai/analyze", async (req, res) => {
+    const { prompt, secret } = req.body;
+    const correctSecret = "mzplus_admin_2025";
+
+    if (!secret || String(secret).trim() !== correctSecret) {
+      return res.status(403).json({ error: "Unauthorized" });
+    }
+
+    try {
+      const response = await ai.models.generateContent({
+        model: "gemini-3-flash-preview",
+        contents: prompt,
+      });
+      res.json({ analysis: response.text });
+    } catch (e) {
+      console.error("AI Analysis failed", e);
+      res.status(500).json({ error: "AI Analysis failed" });
+    }
   });
 
   // Vite middleware for development

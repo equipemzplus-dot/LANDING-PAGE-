@@ -1,0 +1,47 @@
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: visits
+// Fields:
+//   - timestamp: timestamp (required)
+//   - country: string (required)
+//   - ip: string
+//   - userAgent: string
+//
+// Collection: clicks
+// Fields:
+//   - timestamp: timestamp (required)
+//   - buttonId: string (required)
+//   - country: string (required)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper Functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        (request.auth.token.email == "equipemzplus@gmail.com" && request.auth.token.email_verified == true);
+    }
+
+    // Visits Collection
+    match /visits/{visitId} {
+      allow read: if isAdmin();
+      allow create: if true; // Allow tracking visits even for unauthenticated users
+      allow update, delete: if isAdmin();
+    }
+
+    // Clicks Collection
+    match /clicks/{clickId} {
+      allow read: if isAdmin();
+      allow create: if true; // Allow tracking clicks even for unauthenticated users
+      allow update, delete: if isAdmin();
+    }
+  }
+}

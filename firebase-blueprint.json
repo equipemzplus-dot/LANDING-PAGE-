@@ -1,0 +1,37 @@
+{
+  "entities": {
+    "Visit": {
+      "title": "Visit",
+      "description": "Record of a user visiting the site",
+      "type": "object",
+      "properties": {
+        "timestamp": { "type": "string", "format": "date-time", "description": "Time of visit" },
+        "country": { "type": "string", "description": "Country of the visitor" },
+        "ip": { "type": "string", "description": "IP address (anonymized/stored)" },
+        "userAgent": { "type": "string", "description": "Browser user agent" }
+      },
+      "required": ["timestamp", "country"]
+    },
+    "Click": {
+      "title": "Click",
+      "description": "Record of a user clicking a CTA button",
+      "type": "object",
+      "properties": {
+        "timestamp": { "type": "string", "format": "date-time", "description": "Time of click" },
+        "buttonId": { "type": "string", "description": "ID of the button clicked" },
+        "country": { "type": "string", "description": "Country of the visitor" }
+      },
+      "required": ["timestamp", "buttonId", "country"]
+    }
+  },
+  "firestore": {
+    "/visits/{visitId}": {
+      "schema": "Visit",
+      "description": "Collection of site visits"
+    },
+    "/clicks/{clickId}": {
+      "schema": "Click",
+      "description": "Collection of button clicks"
+    }
+  }
+}

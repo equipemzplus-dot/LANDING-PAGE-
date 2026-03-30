@@ -3,6 +3,10 @@ import { Zap, CheckCircle2, ArrowRight, BarChart3, Globe, MousePointer2, Users, 
 import { useState, useEffect, ReactNode } from "react";
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, PieChart, Pie } from 'recharts';
 
+import { db, auth, loginWithGoogle } from "./firebase";
+import { collection, addDoc, serverTimestamp, query, orderBy, limit, getDocs, where, Timestamp } from "firebase/firestore";
+import { onAuthStateChanged, User } from "firebase/auth";
+
 export default function App() {
   const [showAdmin, setShowAdmin] = useState(false);
   const [adminStats, setAdminStats] = useState<any>(null);
@@ -10,6 +14,15 @@ export default function App() {
   const [adminPassword, setAdminPassword] = useState("");
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
   const [adminClickCount, setAdminClickCount] = useState(0);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+
+  // Auth listener
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setCurrentUser(user);
+    });
+    return () => unsubscribe();
+  }, []);
 
   // Admin trigger logic
   const handleLogoClick = () => {
@@ -32,9 +45,19 @@ export default function App() {
   useEffect(() => {
     const trackVisit = async () => {
       try {
-        const res = await fetch("/api/track/visit", { method: "POST" });
-        const data = await res.json();
-        if (data.country) setUserCountry(data.country);
+        // Get country from IP lookup API
+        const ipRes = await fetch("https://ipwho.is/");
+        const ipData = await ipRes.json();
+        const country = ipData.success ? ipData.country : "Unknown";
+        setUserCountry(country);
+
+        // Save to Firestore
+        await addDoc(collection(db, "visits"), {
+          timestamp: serverTimestamp(),
+          country: country,
+          ip: ipData.ip || "Unknown",
+          userAgent: navigator.userAgent
+        });
       } catch (e) {
         console.error("Tracking visit failed", e);
       }
@@ -44,28 +67,156 @@ export default function App() {
 
   const trackClick = async (buttonId: string) => {
     try {
-      await fetch("/api/track/click", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ buttonId, country: userCountry }),
+      await addDoc(collection(db, "clicks"), {
+        timestamp: serverTimestamp(),
+        buttonId,
+        country: userCountry
       });
     } catch (e) {
       console.error("Tracking click failed", e);
     }
   };
 
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+
   const fetchStats = async () => {
-    try {
-      const res = await fetch(`/api/admin/stats?secret=mzplus_admin_2025`);
-      if (res.ok) {
-        const data = await res.json();
-        setAdminStats(data);
-        setIsAdminAuthenticated(true);
-      } else {
-        alert("Accès refusé. Mot de passe incorrect.");
+    // Check password first
+    if (adminPassword.trim() !== "mzplus_admin_2025") {
+      alert("Accès refusé. Mot de passe incorrect.");
+      return;
+    }
+
+    // Then handle Google Auth for Firestore access
+    if (!currentUser) {
+      if (isLoggingIn) return;
+      setIsLoggingIn(true);
+      try {
+        const user = await loginWithGoogle();
+        if (user.email !== "equipemzplus@gmail.com") {
+          alert("Accès refusé. Vous n'êtes pas l'administrateur autorisé.");
+          await auth.signOut();
+          setIsLoggingIn(false);
+          return;
+        }
+      } catch (e) {
+        // Error already handled in loginWithGoogle
+        setIsLoggingIn(false);
+        return;
       }
+      setIsLoggingIn(false);
+    }
+
+    try {
+      // Fetch data from Firestore
+      const visitsSnap = await getDocs(collection(db, "visits"));
+      const clicksSnap = await getDocs(collection(db, "clicks"));
+
+      const visits = visitsSnap.docs.map(d => ({ ...d.data(), id: d.id }));
+      const clicks = clicksSnap.docs.map(d => ({ ...d.data(), id: d.id }));
+
+      // Process stats
+      const now = new Date();
+      const todayStr = now.toISOString().split('T')[0];
+      const yesterday = new Date(now);
+      yesterday.setDate(now.getDate() - 1);
+      const yesterdayStr = yesterday.toISOString().split('T')[0];
+      const weekAgo = new Date(now);
+      weekAgo.setDate(now.getDate() - 7);
+
+      const filterByDate = (items: any[], dateStr: string) => 
+        items.filter(i => {
+          const ts = i.timestamp?.toDate ? i.timestamp.toDate() : new Date(i.timestamp);
+          return ts.toISOString().split('T')[0] === dateStr;
+        });
+
+      const filterAfterDate = (items: any[], date: Date) =>
+        items.filter(i => {
+          const ts = i.timestamp?.toDate ? i.timestamp.toDate() : new Date(i.timestamp);
+          return ts >= date;
+        });
+
+      const stats = {
+        total: { visits: visits.length, clicks: clicks.length },
+        today: { 
+          visits: filterByDate(visits, todayStr).length, 
+          clicks: filterByDate(clicks, todayStr).length 
+        },
+        yesterday: { 
+          visits: filterByDate(visits, yesterdayStr).length, 
+          clicks: filterByDate(clicks, yesterdayStr).length 
+        },
+        week: { 
+          visits: filterAfterDate(visits, weekAgo).length, 
+          clicks: filterAfterDate(clicks, weekAgo).length 
+        }
+      };
+
+      // Group by country
+      const groupByCountry = (items: any[]) => {
+        const groups: any = {};
+        items.forEach(i => {
+          groups[i.country] = (groups[i.country] || 0) + 1;
+        });
+        return Object.entries(groups).map(([country, count]) => ({ country, count })).sort((a: any, b: any) => b.count - a.count);
+      };
+
+      const visitsByCountry = groupByCountry(visits);
+      const clicksByCountry = groupByCountry(clicks);
+
+      // Recent visits
+      const recentVisitsQuery = query(collection(db, "visits"), orderBy("timestamp", "desc"), limit(15));
+      const recentVisitsSnap = await getDocs(recentVisitsQuery);
+      const recentVisits = recentVisitsSnap.docs.map(d => {
+        const data = d.data();
+        return {
+          country: data.country,
+          timestamp: data.timestamp?.toDate ? data.timestamp.toDate().toISOString() : data.timestamp
+        };
+      });
+
+      setAdminStats({
+        ...stats,
+        visitsByCountry,
+        clicksByCountry,
+        recentVisits,
+        conversionRate: stats.total.visits > 0 ? ((stats.total.clicks / stats.total.visits) * 100).toFixed(2) : 0
+      });
+      setIsAdminAuthenticated(true);
     } catch (e) {
       console.error("Fetching stats failed", e);
+      alert("Erreur lors de la récupération des données Firestore.");
+    }
+  };
+
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [aiAnalysis, setAiAnalysis] = useState("");
+
+  const generateAIAnalysis = async () => {
+    if (!adminStats) return;
+    setIsAnalyzing(true);
+    try {
+      const prompt = `Analyse ces statistiques pour mon business MZ+ et donne-moi un rapport court et percutant en français :
+      - Visites totales : ${adminStats.total.visits}
+      - Clics totaux : ${adminStats.total.clicks}
+      - Taux de conversion : ${adminStats.conversionRate}%
+      - Visites aujourd'hui : ${adminStats.today.visits}
+      - Pays les plus actifs : ${adminStats.visitsByCountry.slice(0, 3).map((v: any) => v.country).join(", ")}
+      Donne des conseils pour améliorer les ventes.`;
+
+      const response = await fetch("/api/ai/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, secret: adminPassword }),
+      });
+      
+      if (response.ok) {
+        const data = await response.json();
+        setAiAnalysis(data.analysis);
+      }
+    } catch (e) {
+      console.error("AI Analysis failed", e);
+    } finally {
+      setIsAnalyzing(false);
     }
   };
 
@@ -229,7 +380,7 @@ export default function App() {
                     <Zap className="text-brand-gold" size={32} />
                   </div>
                   <h3 className="text-2xl font-bold">Accès Restreint</h3>
-                  <p className="text-white/60 text-sm">Entrez le mot de passe administrateur pour accéder aux statistiques.</p>
+                  <p className="text-white/60 text-sm">Entrez le mot de passe et connectez-vous avec Google pour voir les stats.</p>
                   <input 
                     type="password" 
                     placeholder="Mot de passe"
@@ -240,20 +391,94 @@ export default function App() {
                   />
                   <button 
                     onClick={fetchStats}
-                    className="w-full bg-brand-gold text-brand-black font-bold py-3 rounded-xl hover:bg-brand-gold/90 transition-colors"
+                    disabled={isLoggingIn}
+                    className="w-full bg-brand-gold text-brand-black font-bold py-3 rounded-xl hover:bg-brand-gold/90 transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
                   >
-                    DÉVERROUILLER
+                    {isLoggingIn ? "CONNEXION..." : (currentUser ? "VOIR LES STATS" : "DÉVERROUILLER AVEC GOOGLE")}
                   </button>
+                  {currentUser && (
+                    <p className="text-[10px] text-emerald-400">Connecté en tant que : {currentUser.email}</p>
+                  )}
                 </div>
               </div>
             ) : adminStats ? (
               <div className="p-6 max-w-7xl mx-auto w-full space-y-8">
                 {/* Stats Grid */}
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                  <StatCard icon={<Users size={20}/>} label="Visites Totales" value={adminStats.totalVisits} color="text-blue-400" />
-                  <StatCard icon={<MousePointer2 size={20}/>} label="Clics CTA" value={adminStats.totalClicks} color="text-brand-gold" />
+                  <StatCard icon={<Users size={20}/>} label="Visites Totales" value={adminStats.total.visits} color="text-blue-400" />
+                  <StatCard icon={<MousePointer2 size={20}/>} label="Clics CTA" value={adminStats.total.clicks} color="text-brand-gold" />
                   <StatCard icon={<TrendingUp size={20}/>} label="Taux de Conv." value={`${adminStats.conversionRate}%`} color="text-emerald-400" />
                   <StatCard icon={<Globe size={20}/>} label="Pays Actifs" value={adminStats.visitsByCountry.length} color="text-purple-400" />
+                </div>
+
+                {/* Periodic Reports */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="bg-zinc-900/50 border border-white/5 rounded-2xl p-4 flex flex-col gap-1">
+                    <p className="text-[10px] text-white/40 uppercase tracking-widest font-bold">Aujourd'hui</p>
+                    <div className="flex justify-between items-end">
+                      <div>
+                        <p className="text-xl font-black text-white">{adminStats.today.visits}</p>
+                        <p className="text-[9px] text-white/30">Visites</p>
+                      </div>
+                      <div className="text-right">
+                        <p className="text-xl font-black text-brand-gold">{adminStats.today.clicks}</p>
+                        <p className="text-[9px] text-white/30">Clics</p>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="bg-zinc-900/50 border border-white/5 rounded-2xl p-4 flex flex-col gap-1">
+                    <p className="text-[10px] text-white/40 uppercase tracking-widest font-bold">Hier</p>
+                    <div className="flex justify-between items-end">
+                      <div>
+                        <p className="text-xl font-black text-white">{adminStats.yesterday.visits}</p>
+                        <p className="text-[9px] text-white/30">Visites</p>
+                      </div>
+                      <div className="text-right">
+                        <p className="text-xl font-black text-brand-gold">{adminStats.yesterday.clicks}</p>
+                        <p className="text-[9px] text-white/30">Clics</p>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="bg-zinc-900/50 border border-white/5 rounded-2xl p-4 flex flex-col gap-1">
+                    <p className="text-[10px] text-white/40 uppercase tracking-widest font-bold">7 Derniers Jours</p>
+                    <div className="flex justify-between items-end">
+                      <div>
+                        <p className="text-xl font-black text-white">{adminStats.week.visits}</p>
+                        <p className="text-[9px] text-white/30">Visites</p>
+                      </div>
+                      <div className="text-right">
+                        <p className="text-xl font-black text-brand-gold">{adminStats.week.clicks}</p>
+                        <p className="text-[9px] text-white/30">Clics</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* AI Analysis Section */}
+                <div className="bg-brand-gold/5 border border-brand-gold/20 rounded-2xl p-6">
+                  <div className="flex justify-between items-center mb-6">
+                    <h3 className="text-lg font-bold flex items-center gap-2">
+                      <Zap size={18} className="text-brand-gold" />
+                      Rapport d'Analyse IA
+                    </h3>
+                    <button 
+                      onClick={generateAIAnalysis}
+                      disabled={isAnalyzing}
+                      className="px-4 py-2 bg-brand-gold text-brand-black text-xs font-bold rounded-lg hover:bg-brand-gold/90 transition-colors disabled:opacity-50"
+                    >
+                      {isAnalyzing ? "ANALYSE EN COURS..." : "GÉNÉRER RAPPORT"}
+                    </button>
+                  </div>
+                  
+                  {aiAnalysis ? (
+                    <div className="prose prose-invert max-w-none text-sm text-white/80 leading-relaxed whitespace-pre-wrap">
+                      {aiAnalysis}
+                    </div>
+                  ) : (
+                    <div className="text-center py-8 text-white/40 text-sm italic">
+                      Cliquez sur le bouton pour générer une analyse intelligente de vos performances.
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
